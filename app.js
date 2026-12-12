@@ -31,11 +31,16 @@ function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = 20000) {
   const ac = new AbortController();
-  const id = setTimeout(() => ac.abort(), timeoutMs);
+  const parent = options.signal;
+  const abort = () => ac.abort();
+  if (parent?.aborted) abort();
+  parent?.addEventListener('abort', abort, {once:true});
+  const id = setTimeout(abort, timeoutMs);
   try {
-    return await fetch(url, { ...options, signal: ac.signal });
+    return await fetch(url, { ...options, signal: ac.signal, redirect:'error', credentials:'omit', cache:'no-store', referrerPolicy:'no-referrer' });
   } finally {
     clearTimeout(id);
+    parent?.removeEventListener('abort', abort);
   }
 }
 
@@ -47,6 +52,7 @@ async function fetchJsonWithRetry(url, options, {
 } = {}) {
   let lastErr = null;
   for (let attempt = 0; attempt <= retries; attempt++) {
+    if (options.signal?.aborted) throw new DOMException('Canceled','AbortError');
     try {
       const r = await fetchWithTimeout(url, options, timeoutMs);
       let j = null;
@@ -62,6 +68,7 @@ async function fetchJsonWithRetry(url, options, {
       return { ok: false, status: r.status, json: j };
     } catch (e) {
       lastErr = e;
+      if (options.signal?.aborted) throw e;
       if (attempt < retries) {
         await sleep(backoffMs * Math.pow(2, attempt));
         continue;
@@ -72,9 +79,9 @@ async function fetchJsonWithRetry(url, options, {
   throw lastErr || new Error("fetch failed");
 }
 
-async function ensureServerAwake() {
+async function ensureServerAwake(signal) {
   // HF Spaces (free) may sleep; first access can take time.
-  const r = await fetchJsonWithRetry(HEALTH_ENDPOINT, { method: "GET" }, {
+  const r = await fetchJsonWithRetry(HEALTH_ENDPOINT, { method: "GET", signal }, {
     timeoutMs: 7000,
     retries: 4,
     backoffMs: 900,
@@ -90,6 +97,22 @@ const JPEG_QUALITY = 0.80;
 const PREVIEW_MAX_DIM = 1600; // limit on-screen canvas size so UI stays usable
 
 let stream = null;
+let cameraEpoch = 0;
+let cameraPending = false;
+let analysisController = null;
+function stopCamera() {
+  ++cameraEpoch;
+  cameraPending = false;
+  for (const track of stream?.getTracks() || []) track.stop();
+  stream = null;
+  cam.srcObject = null;
+  btnCapture.textContent = "🎥 カメラ起動 / Start camera";
+}
+function cancelAnalysis() {
+  ++lastRunId;
+  analysisController?.abort();
+  analysisController = null;
+}
 let frozen = false;
 let lastRunId = 0; // cancels stale async results
 
@@ -230,17 +253,18 @@ async function canvasToJpegBlob(canvas) {
   return await new Promise((res) => tmp.toBlob(res, "image/jpeg", JPEG_QUALITY));
 }
 
-async function postTags(topk) {
+async function postTags(topk, signal) {
   const blob = await canvasToJpegBlob(shot);
+  if (signal?.aborted) throw new DOMException('Canceled','AbortError');
   const fd = new FormData();
   fd.append("image", blob, "capture.jpg");
 
   const url = new URL(TAGGER_ENDPOINT.replace(/\/$/, "") + "/tagger");
   url.searchParams.set("topk", String(topk));
 
-  const res = await fetchJsonWithRetry(url.toString(), { method: "POST", body: fd }, {
+  const res = await fetchJsonWithRetry(url.toString(), { method: "POST", body: fd, signal }, {
     timeoutMs: 65000,
-    retries: 2,
+    retries: 0,
     backoffMs: 1000,
     retryStatuses: [429, 502, 503, 504],
   });
@@ -254,9 +278,9 @@ async function postTags(topk) {
   return tags.filter((t) => t.label);
 }
 
-async function translateTexts(texts, target) {
+async function translateTexts(texts, target, signal) {
   const res = await fetchJsonWithRetry(TRANSLATE_ENDPOINT, {
-    method: "POST",
+    method: "POST", signal,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ target, texts }),
   }, {
@@ -280,7 +304,7 @@ async function translateTexts(texts, target) {
   };
 }
 
-async function translateWithCache(texts, lang) {
+async function translateWithCache(texts, lang, signal) {
   const cache = loadTrCache(lang);
   const out = new Array(texts.length);
   const idxByKey = new Map();
@@ -305,7 +329,8 @@ async function translateWithCache(texts, lang) {
     return { values: out, provider: 'cache', fallbackUsed: false, hadMiss: false, error: null, detail: null };
   }
 
-  const trRes = await translateTexts(missing, lang);
+  const trRes = await translateTexts(missing, lang, signal);
+  if (signal?.aborted) throw new DOMException('Canceled','AbortError');
   const tr = trRes && Array.isArray(trRes.textsTranslated) ? trRes.textsTranslated : null;
   if (!tr) {
     return {
@@ -392,37 +417,43 @@ function renderTags(items) {
 
 // ---------- Camera ----------
 async function initCam() {
-  const primary = { video: { facingMode: { ideal: "environment" } }, audio: false };
-  const fallback = { video: true, audio: false };
-
+  if (cameraPending || document.hidden) return false;
+  const epoch = ++cameraEpoch;
+  cameraPending = true;
+  let acquired = null;
+  const current = () => epoch === cameraEpoch && !document.hidden;
   try {
     try {
-      stream = await navigator.mediaDevices.getUserMedia(primary);
-    } catch (e1) {
-      console.warn("primary getUserMedia failed, retrying with fallback", e1);
-      stream = await navigator.mediaDevices.getUserMedia(fallback);
+      acquired = await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:"environment"}},audio:false});
+    } catch (error) {
+      if (!current()) return false;
+      if (error?.name === "NotAllowedError" || error?.name === "SecurityError") throw error;
+      acquired = await navigator.mediaDevices.getUserMedia({video:true,audio:false});
     }
-
+    if (!current()) { for (const t of acquired.getTracks()) t.stop(); return false; }
+    stream = acquired;
     cam.srcObject = stream;
-    await new Promise((res) => (cam.onloadedmetadata = res));
     await cam.play();
-
-    // Now the preview is live. Next tap captures.
+    if (!current()) { for (const t of acquired.getTracks()) t.stop(); return false; }
     btnCapture.textContent = "📸 撮影 / Capture";
-
     setStatus("準備完了：📸で撮影 → 🔎でタグ解析 / または 🖼で画像選択");
     return true;
-  } catch (e) {
-    console.error(e);
-    stream = null;
-    cam.srcObject = null;
-    setStatus("カメラを起動できませんでした。権限（カメラ許可）/ HTTPS / ブラウザ設定をご確認ください。ダメな場合は🖼から選べます。");
+  } catch {
+    if (acquired) for (const t of acquired.getTracks()) t.stop();
+    if (current()) {
+      stopCamera();
+      setStatus("カメラを起動できませんでした。画像選択も利用できます。");
+    }
     return false;
+  } finally {
+    if (epoch === cameraEpoch) cameraPending = false;
   }
 }
 
 async function freezeFrame() {
+  const epoch = cameraEpoch;
   const ready = await waitForVideoReady(1500);
+  if (epoch !== cameraEpoch || document.hidden || !stream) return false;
   const w = cam.videoWidth || 0;
   const h = cam.videoHeight || 0;
 
@@ -432,6 +463,8 @@ async function freezeFrame() {
   }
 
   drawImageToShot(cam, w, h);
+  stopCamera();
+  cancelAnalysis();
   cam.style.display = "none";
   shot.style.display = "block";
   frozen = true;
@@ -444,6 +477,8 @@ async function freezeFrame() {
 }
 
 function unfreeze() {
+  cancelAnalysis();
+  stopCamera();
   frozen = false;
   cam.style.display = "block";
   shot.style.display = "none";
@@ -464,17 +499,11 @@ function unfreeze() {
 }
 
 btnCapture.onclick = async () => {
+  if (cameraPending || document.hidden) return;
   // Many mobile browsers require a user gesture for getUserMedia.
   if (!stream) {
     setStatus("カメラ起動中…（許可が必要です）");
-    const ok = await initCam();
-    if (!ok) {
-      try {
-        file.value = "";
-        file.click();
-      } catch {}
-      return;
-    }
+    await initCam();
     // Start camera only (do not capture immediately).
     return;
   }
@@ -495,19 +524,14 @@ file.addEventListener("change", async () => {
   const f = file.files?.[0];
   if (!f) return;
 
-  // Stop live camera stream while analyzing a picked image (battery saver)
-  try {
-    if (stream) {
-      for (const t of stream.getTracks()) t.stop();
-      stream = null;
-      cam.srcObject = null;
-    }
-  } catch {}
-
+  stopCamera();
+  cancelAnalysis();
+  const run = lastRunId;
   const img = new Image();
   const url = URL.createObjectURL(f);
   img.onload = () => {
     try { URL.revokeObjectURL(url); } catch {}
+    if (run !== lastRunId || document.hidden) return;
     drawImageToShot(img, img.naturalWidth || img.width, img.naturalHeight || img.height);
 
     cam.style.display = "none";
@@ -522,14 +546,20 @@ file.addEventListener("change", async () => {
   };
   img.onerror = () => {
     try { URL.revokeObjectURL(url); } catch {}
-    setStatus("画像を読み込めませんでした。別の画像を選んでください。");
+    if (run === lastRunId) setStatus("画像を読み込めませんでした。別の画像を選んでください。");
   };
   img.src = url;
 });
 
 // ---------- Analyze ----------
 btnAnalyze.onclick = async () => {
-  const runId = ++lastRunId;
+  if (!frozen || analysisController || document.hidden) return;
+  if (!window.confirm('解析のため、写真を外部の画像解析サーバー（Hugging Face Spaces）へ送信します。送信しますか？')) return;
+  cancelAnalysis();
+  const runId = lastRunId;
+  const controller = analysisController = new AbortController();
+  const signal = controller.signal;
+  enableActions(false);
 
   try {
     if (!frozen) {
@@ -541,14 +571,15 @@ btnAnalyze.onclick = async () => {
 
     // HF無料Spaceはスリープすることがあります。起動直後は応答まで時間がかかるので、先に /health で起動確認します。
     setStatus("サーバー確認中…（HF無料はスリープ後に起動が必要です）");
-    await ensureServerAwake().catch(() => false);
+    await ensureServerAwake(signal).catch(() => false);
+    if (runId !== lastRunId || signal.aborted) return;
 
     // Phase 1: Tagger
     const t0 = performance.now();
     setStatus("タグ解析中…（画像送信中）");
     tagsEl.textContent = "解析中…";
 
-    const tagsEn = await postTags(topk);
+    const tagsEn = await postTags(topk, signal);
     if (runId !== lastRunId) return;
 
     if (!tagsEn.length) {
@@ -579,9 +610,9 @@ btnAnalyze.onclick = async () => {
     const trErrs = [];
     const trMeta = [];
     const [jaRes, zhRes, koRes] = await Promise.all([
-      translateWithCache(texts, "ja").then((v) => ({ ok: true, v, lang: 'ja' })).catch((e) => ({ ok: false, e, lang: 'ja' })),
-      translateWithCache(texts, "zh").then((v) => ({ ok: true, v, lang: 'zh' })).catch((e) => ({ ok: false, e, lang: 'zh' })),
-      translateWithCache(texts, "ko").then((v) => ({ ok: true, v, lang: 'ko' })).catch((e) => ({ ok: false, e, lang: 'ko' })),
+      translateWithCache(texts, "ja", signal).then((v) => ({ ok: true, v, lang: 'ja' })).catch((e) => ({ ok: false, e, lang: 'ja' })),
+      translateWithCache(texts, "zh", signal).then((v) => ({ ok: true, v, lang: 'zh' })).catch((e) => ({ ok: false, e, lang: 'zh' })),
+      translateWithCache(texts, "ko", signal).then((v) => ({ ok: true, v, lang: 'ko' })).catch((e) => ({ ok: false, e, lang: 'ko' })),
     ]);
 
     if (jaRes.ok) { trJa = jaRes.v.values; trMeta.push({ lang: 'ja', ...jaRes.v }); } else trErrs.push(jaRes.e);
@@ -627,9 +658,11 @@ btnAnalyze.onclick = async () => {
       setStatus(`完了（${dt}ms）：各言語をタップすると発音します`);
     }
   } catch (e) {
-    console.error(e);
-    setStatus("エラー：" + (e?.message || e));
+    if (runId !== lastRunId || signal.aborted) return;
+    setStatus("解析に失敗しました。もう一度お試しください。");
     tagsEl.textContent = "エラーが発生しました。";
+  } finally {
+    if (analysisController === controller) { analysisController = null; enableActions(frozen); }
   }
 };
 
@@ -647,18 +680,9 @@ if ("serviceWorker" in navigator) {
 }
 
 // ---------- lifecycle (battery / camera permissions) ----------
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden) {
-    try {
-      if (stream) {
-        for (const t of stream.getTracks()) t.stop();
-        stream = null;
-        cam.srcObject = null;
-        btnCapture.textContent = "🎥 カメラ起動 / Start camera";
-      }
-    } catch {}
-  }
-});
+function suspendCapture() { stopCamera(); cancelAnalysis(); enableActions(frozen); }
+document.addEventListener('visibilitychange', () => { if (document.hidden) suspendCapture(); });
+window.addEventListener('pagehide', suspendCapture);
 
 // Initial
 enableActions(false);
