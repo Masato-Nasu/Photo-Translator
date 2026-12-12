@@ -1,70 +1,28 @@
-const CACHE = "photo-translator-pwa-v18";
-const ASSETS = [
-  "./",
-  "./index.html",
-  "./app.js",
-  "./manifest.json",
-  "./icons/icon-192.png",
-  "./icons/icon-512.png"
-];
-
-// Install: cache what we can (do not fail the whole install if one file is missing)
-self.addEventListener("install", (e) => {
-  e.waitUntil((async () => {
-    const cache = await caches.open(CACHE);
-    const results = await Promise.allSettled(
-      ASSETS.map((u) => cache.add(new Request(u, { cache: "reload" })))
-    );
-    // If everything failed, we still want the SW installed; offline won't work but it avoids "stuck" state.
-    // (No throw here.)
-    self.skipWaiting();
-  })());
-});
-
-self.addEventListener("activate", (e) => {
-  e.waitUntil((async () => {
-    const keys = await caches.keys();
-    await Promise.all(
-      keys
-        .filter((k) => k.startsWith("photo-") || k.startsWith("photo-translator") || k.startsWith("photo-tagger"))
-        .filter((k) => k !== CACHE)
-        .map((k) => caches.delete(k))
-    );
-    await self.clients.claim();
-  })());
-});
-
-self.addEventListener("fetch", (e) => {
-  const req = e.request;
-  const url = new URL(req.url);
-
-  // Only handle same-origin requests
-  if (url.origin !== location.origin) return;
-
-  // Navigation: network-first, fallback to cached shell
-  if (req.mode === "navigate") {
-    e.respondWith((async () => {
-      try {
-        const fresh = await fetch(req);
-        const cache = await caches.open(CACHE);
-        cache.put("./", fresh.clone());
-        return fresh;
-      } catch (err) {
-        return (await caches.match("./")) || (await caches.match("./index.html"));
-      }
-    })());
-    return;
-  }
-
-  // Static: stale-while-revalidate
-  e.respondWith((async () => {
-    const cache = await caches.open(CACHE);
-    const cached = await cache.match(req);
-    const fetchPromise = fetch(req).then((fresh) => {
-      cache.put(req, fresh.clone());
-      return fresh;
-    }).catch(() => null);
-
-    return cached || (await fetchPromise) || cached;
-  })());
+const CACHE = "photo-translator-pwa-v19-security1";
+const scope = new URL(self.registration.scope);
+const root = scope.href;
+const urls = ["./","./app.js?v=20261212-security1","./manifest.json","./icons/icon-192.png","./icons/icon-512.png"].map(x=>new URL(x,scope).href);
+const allowed = new Set(urls);
+self.addEventListener("install",e=>e.waitUntil((async()=>{
+ const c=await caches.open(CACHE);
+ for(const url of urls){
+  const r=await fetch(new Request(url,{cache:"reload",redirect:"error",credentials:"omit",referrerPolicy:"no-referrer"}));
+  if(!r.ok||r.redirected||((r.headers.get("content-type")||"").includes("text/html") !== (url===root)))throw Error("App asset unavailable");
+  await c.put(url,r);
+ }
+ await self.skipWaiting();
+})()));
+self.addEventListener("activate",e=>e.waitUntil((async()=>{
+ for(const key of await caches.keys())if(key.startsWith("photo-translator-pwa-")&&key!==CACHE)await caches.delete(key);
+ await self.clients.claim();
+})()));
+self.addEventListener("fetch",e=>{
+ const req=e.request,url=new URL(req.url);
+ if(req.method!=="GET"||req.headers.has("Authorization")||url.origin!==scope.origin)return;
+ if(req.mode==="navigate"){
+  if(url.pathname!==scope.pathname&&url.pathname!==new URL("index.html",scope).pathname)return;
+  e.respondWith((async()=>{try{return await fetch(req,{cache:"no-store"})}catch{return (await (await caches.open(CACHE)).match(root))||Response.error()}})());return;
+ }
+ if(!allowed.has(url.href))return;
+ e.respondWith((async()=>{const c=await caches.open(CACHE);return (await c.match(url.href))||fetch(req)})());
 });
