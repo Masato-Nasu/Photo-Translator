@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFileSync} from 'node:fs';
-const read=p=>readFileSync(new URL(p,import.meta.url),'utf8');
+const read=p=>readFileSync(new URL('../'+p,import.meta.url),'utf8');
 const app=read('app.js');
 test('camera acquired after cancellation is released without attaching to video',async()=>{
  let resolve;
