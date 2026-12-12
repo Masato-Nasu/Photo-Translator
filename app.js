@@ -527,6 +527,8 @@ file.addEventListener("change", async () => {
   stopCamera();
   cancelAnalysis();
   const run = lastRunId;
+  frozen = false;
+  enableActions(false);
   const img = new Image();
   const url = URL.createObjectURL(f);
   img.onload = () => {
@@ -546,7 +548,7 @@ file.addEventListener("change", async () => {
   };
   img.onerror = () => {
     try { URL.revokeObjectURL(url); } catch {}
-    if (run === lastRunId) setStatus("画像を読み込めませんでした。別の画像を選んでください。");
+    if (run === lastRunId) { unfreeze(); setStatus("画像を読み込めませんでした。別の画像を選んでください。"); }
   };
   img.src = url;
 });
